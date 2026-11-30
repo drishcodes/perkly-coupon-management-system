@@ -1,0 +1,6 @@
+- name: Configure app host
+  hosts: coupon_servers
+  become: true
+  tasks:
+    - name: Create deployment directory
+      ansible.builtin.file: {path: /opt/coupon-management, state: directory, owner: "{{ ansible_user }}", group: "{{ ansible_user }}", mode: '0750'}

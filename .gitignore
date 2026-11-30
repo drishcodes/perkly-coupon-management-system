@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+node_modules/
+frontend/dist/
+ansible/group_vars/all/vault.yml
+*.retry
+.DS_Store

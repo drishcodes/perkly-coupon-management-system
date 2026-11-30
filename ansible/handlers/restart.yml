@@ -1,0 +1,9 @@
+- name: Rebuild and restart coupon services
+  ansible.builtin.command: docker compose --parallel 1 up -d --build
+  args:
+    chdir: "{{ app_dir }}"
+
+- name: Reload Nginx
+  ansible.builtin.command: docker compose exec -T nginx nginx -s reload
+  args:
+    chdir: "{{ app_dir }}"

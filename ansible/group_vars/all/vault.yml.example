@@ -1,0 +1,3 @@
+# Copy to vault.yml and encrypt with ansible-vault encrypt.
+vault_mongodb_uri: "mongodb+srv://USER:PASSWORD@cluster.example.mongodb.net/coupons?retryWrites=true&w=majority"
+vault_jwt_secret: "replace-with-long-random-secret-key"

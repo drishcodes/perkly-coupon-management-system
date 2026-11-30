@@ -1,0 +1,161 @@
+- name: Deploy the coupon management application
+  hosts: coupon_servers
+  become: true
+  vars:
+    app_dir: /opt/coupon-management
+    project_dir: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Create deployment directories
+      ansible.builtin.file:
+        path: "{{ app_dir }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: ['', backend, backend/src, backend/src/routes, backend/src/middleware, backend/src/services, frontend, frontend/src, nginx, certbot/conf, certbot/webroot]
+
+    - name: Copy Compose and Nginx configuration
+      ansible.builtin.copy:
+        src: "{{ project_dir }}/{{ item.src }}"
+        dest: "{{ app_dir }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - { src: docker-compose.yml, dest: docker-compose.yml }
+        - { src: nginx/nginx.conf, dest: nginx/nginx.conf }
+        - { src: frontend/Dockerfile, dest: frontend/Dockerfile }
+        - { src: frontend/.dockerignore, dest: frontend/.dockerignore }
+        - { src: frontend/index.html, dest: frontend/index.html }
+        - { src: frontend/package.json, dest: frontend/package.json }
+        - { src: frontend/package-lock.json, dest: frontend/package-lock.json }
+        - { src: backend/Dockerfile, dest: backend/Dockerfile }
+        - { src: backend/.dockerignore, dest: backend/.dockerignore }
+        - { src: backend/package.json, dest: backend/package.json }
+        - { src: backend/package-lock.json, dest: backend/package-lock.json }
+      notify: Rebuild and restart coupon services
+
+    - name: Copy backend source
+      ansible.builtin.copy:
+        src: "{{ project_dir }}/backend/src/"
+        dest: "{{ app_dir }}/backend/src/"
+        owner: root
+        group: root
+        mode: preserve
+      notify: Rebuild and restart coupon services
+
+    - name: Copy frontend source
+      ansible.builtin.copy:
+        src: "{{ project_dir }}/frontend/src/"
+        dest: "{{ app_dir }}/frontend/src/"
+        owner: root
+        group: root
+        mode: preserve
+      notify: Rebuild and restart coupon services
+
+    - name: Write protected production environment
+      ansible.builtin.template:
+        src: templates/env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      notify: Rebuild and restart coupon services
+
+    - name: Require an ACME email when HTTPS is requested
+      ansible.builtin.assert:
+        that:
+          - app_domain | default('') | length == 0 or (app_domain is match('^[A-Za-z0-9.-]+$') and '.' in app_domain)
+          - app_domain | default('') | length == 0 or (acme_email is match('^[^@ ]+@[^@ ]+\.[^@ ]+$'))
+        fail_msg: Supply a valid domain name and email for HTTPS, or leave the domain blank.
+
+    - name: Build and start Compose services
+      ansible.builtin.command: docker compose --parallel 1 up -d --build
+      args:
+        chdir: "{{ app_dir }}"
+      register: deployment
+      changed_when: "deployment.rc == 0 and ('Running' not in deployment.stdout or 'Started' in deployment.stdout or 'Built' in deployment.stdout or 'Created' in deployment.stdout)"
+
+    - name: Recreate Nginx to refresh Docker upstream addresses
+      ansible.builtin.command: docker compose up -d --force-recreate nginx
+      args:
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    - name: Verify application health through Nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/api/health
+        status_code: 200
+      register: health
+      retries: 12
+      delay: 5
+      until: health.status == 200
+
+    - name: Check for an existing certificate
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/certbot/conf/live/{{ app_domain }}/fullchain.pem"
+      register: existing_certificate
+      when: app_domain | default('') | length > 0
+
+    - name: Request a Let's Encrypt certificate
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --rm
+          - -v
+          - "{{ app_dir }}/certbot/conf:/etc/letsencrypt"
+          - -v
+          - "{{ app_dir }}/certbot/webroot:/var/www/certbot"
+          - certbot/certbot:latest
+          - certonly
+          - --webroot
+          - --webroot-path
+          - /var/www/certbot
+          - --domain
+          - "{{ app_domain }}"
+          - --email
+          - "{{ acme_email }}"
+          - --agree-tos
+          - --no-eff-email
+          - --non-interactive
+      when:
+        - app_domain | default('') | length > 0
+        - not existing_certificate.stat.exists
+      register: certificate
+      changed_when: "'Congratulations' in certificate.stdout"
+
+    - name: Configure Nginx for the chosen domain or public IP
+      ansible.builtin.template:
+        src: templates/nginx.conf.j2
+        dest: "{{ app_dir }}/nginx/nginx.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Reload Nginx
+
+    - name: Apply Nginx configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify HTTPS
+      ansible.builtin.uri:
+        url: "https://{{ app_domain }}/api/health"
+        status_code: 200
+      when: app_domain | default('') | length > 0
+
+    - name: Schedule certificate renewal
+      ansible.builtin.cron:
+        name: Renew Perkly Let's Encrypt certificate
+        user: root
+        minute: '19'
+        hour: '3'
+        job: >-
+          docker run --rm -v {{ app_dir }}/certbot/conf:/etc/letsencrypt
+          -v {{ app_dir }}/certbot/webroot:/var/www/certbot certbot/certbot:latest renew --quiet
+          && docker compose -f {{ app_dir }}/docker-compose.yml exec -T nginx nginx -s reload
+      when: app_domain | default('') | length > 0
+
+  handlers:
+    - name: Load application handlers
+      ansible.builtin.import_tasks: handlers/restart.yml

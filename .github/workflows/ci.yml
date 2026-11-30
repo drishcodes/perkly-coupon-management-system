@@ -1,0 +1,113 @@
+name: Coupon system CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy_to_aws:
+        description: Deploy the main branch to the AWS EC2 instance
+        type: boolean
+        required: false
+        default: false
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Install and test backend
+        working-directory: backend
+        run: npm ci && npm test
+      - name: Install and build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Validate Compose configuration
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+      - name: Build application images
+        run: docker compose build
+
+  deploy-aws:
+    name: Deploy to AWS EC2
+    needs: test-and-build
+    if: ${{ github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ENABLED == 'true' && (github.event_name == 'push' || inputs.deploy_to_aws) }}
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    concurrency:
+      group: perkly-aws-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Ansible and protected deployment files
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          ANSIBLE_VAULT_PASSWORD: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?Add EC2_HOST as a GitHub Actions secret}"
+          : "${EC2_SSH_PRIVATE_KEY:?Add EC2_SSH_PRIVATE_KEY as a GitHub Actions secret}"
+          : "${EC2_KNOWN_HOSTS:?Add EC2_KNOWN_HOSTS as a GitHub Actions secret}"
+          : "${ANSIBLE_VAULT_PASSWORD:?Add ANSIBLE_VAULT_PASSWORD as a GitHub Actions secret}"
+          : "${MONGODB_URI:?Add MONGODB_URI as a GitHub Actions secret}"
+          : "${JWT_SECRET:?Add JWT_SECRET as a GitHub Actions secret}"
+          python3 -c 'import ipaddress,os; ipaddress.ip_address(os.environ["EC2_HOST"])'
+
+          python3 -m venv "$RUNNER_TEMP/ansible-venv"
+          "$RUNNER_TEMP/ansible-venv/bin/pip" install --quiet ansible-core
+
+          install -m 700 -d "$RUNNER_TEMP/perkly-ssh"
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/perkly-ssh/ec2.pem"
+          chmod 600 "$RUNNER_TEMP/perkly-ssh/ec2.pem"
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > "$RUNNER_TEMP/perkly-ssh/known_hosts"
+          printf '%s' "$ANSIBLE_VAULT_PASSWORD" > "$RUNNER_TEMP/ansible-vault-password"
+          chmod 600 "$RUNNER_TEMP/ansible-vault-password"
+
+          python3 - <<'PY'
+          import json, os
+          with open("ansible/group_vars/all/vault.yml", "w", encoding="utf-8") as f:
+              json.dump({
+                  "vault_mongodb_uri": os.environ["MONGODB_URI"],
+                  "vault_jwt_secret": os.environ["JWT_SECRET"],
+              }, f)
+              f.write("\n")
+          PY
+          chmod 600 ansible/group_vars/all/vault.yml
+          "$RUNNER_TEMP/ansible-venv/bin/ansible-vault" encrypt ansible/group_vars/all/vault.yml --vault-password-file "$RUNNER_TEMP/ansible-vault-password"
+
+          cat > "$RUNNER_TEMP/inventory.ini" <<EOF
+          [coupon_servers]
+          coupon-demo ansible_host=${EC2_HOST} ansible_user=ubuntu ansible_ssh_private_key_file=$RUNNER_TEMP/perkly-ssh/ec2.pem ansible_ssh_common_args='-o UserKnownHostsFile=$RUNNER_TEMP/perkly-ssh/known_hosts -o StrictHostKeyChecking=yes'
+          [coupon_servers:vars]
+          ansible_python_interpreter=/usr/bin/python3
+          EOF
+          echo "ANSIBLE_CONFIG=$GITHUB_WORKSPACE/ansible/ansible.cfg" >> "$GITHUB_ENV"
+
+      - name: Deploy application and verify health
+        run: >-
+          "$RUNNER_TEMP/ansible-venv/bin/ansible-playbook"
+          -i "$RUNNER_TEMP/inventory.ini"
+          ansible/deploy-application.yml
+          --vault-password-file "$RUNNER_TEMP/ansible-vault-password"
+
+      - name: Remove temporary deployment secrets
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/perkly-ssh/ec2.pem"
+          rm -f "$RUNNER_TEMP/perkly-ssh/known_hosts"
+          rm -f "$RUNNER_TEMP/ansible-vault-password"
+          rm -f "$GITHUB_WORKSPACE/ansible/group_vars/all/vault.yml"
